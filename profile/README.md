@@ -34,7 +34,7 @@ Media processing API for developers and agents
 
 Rendobar is a media processing platform for developers and agents. You send a job over one REST endpoint and get back a processed file. Rendobar runs the heavy work on managed serverless infrastructure, so there are no servers to provision, no queues to babysit, and no FFmpeg builds to maintain.
 
-The platform exposes several products. Rendobar's FFmpeg API runs raw FFmpeg commands in a sandboxed container. Alongside it sit higher-level operations for captions, watermarks, transcoding, and more, all billed from a single credit balance. It is MCP-native, so AI agents can call it through the Model Context Protocol the same way a human calls the REST API.
+The platform exposes several products. Rendobar's FFmpeg API runs raw FFmpeg commands in a sandboxed container. Alongside it sit higher-level operations like captions and video composition, all billed from a single credit balance. It is MCP-native, so AI agents can call it through the Model Context Protocol the same way a human calls the REST API.
 
 ## Start here
 
