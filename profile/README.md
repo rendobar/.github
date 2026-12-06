@@ -55,6 +55,7 @@ The platform exposes several products. Rendobar's FFmpeg API runs raw FFmpeg com
 
 - **Docs:** [rendobar.com/docs](https://rendobar.com/docs)
 - **Discord:** [discord.gg/kAGqjBzx8N](https://discord.gg/kAGqjBzx8N)
+- **Service status:** [status.rendobar.com](https://status.rendobar.com)
 - **Bugs:** open an issue on the relevant repository.
 - **Security:** see [SECURITY.md](https://github.com/rendobar/.github/blob/main/SECURITY.md). Please report privately.
 
