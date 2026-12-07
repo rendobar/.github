@@ -49,7 +49,6 @@ jobs:
       attempt: ${{ steps.gate.outputs.attempt }}
       comment: ${{ steps.gate.outputs.comment }}
       escalate: ${{ steps.gate.outputs.escalate }}
-      coverage: ${{ steps.coverage.outputs.file }}
     steps:
       - name: Decide whether to attempt a fix
         id: gate
@@ -91,21 +90,6 @@ jobs:
           id=$(gh api "repos/$REPO/issues/$PR/comments" -f body="$MARKER
           Automated fix, attempt $attempt of $MAX_ATTEMPTS, for the failed run $RUN_URL. Working on it." --jq .id)
           { echo "run=true"; echo "attempt=$attempt"; echo "comment=$id"; } >> "$GITHUB_OUTPUT"
-      # A regenerated spec can add routes. Whether an SDK wraps a new route or skips it
-      # follows the TypeScript SDK's list in the (private) monorepo. Fetched here, not
-      # in the fix job, so the PAT never sits in the job that runs dependency code.
-      - name: Fetch the TypeScript SDK's wrap-or-skip list
-        id: coverage
-        if: steps.gate.outputs.run == 'true' && startsWith(github.event.workflow_run.head_branch, 'regenerate/')
-        env:
-          GH_TOKEN: ${{ secrets.ORG_AUTOMATION_PAT }}
-        run: |
-          # A job output, not an artifact: artifacts of a public repo are downloadable by anyone.
-          if file=$(gh api repos/rendobar/rendobar/contents/packages/sdk/src/__tests__/spec-coverage.test.ts --jq .content); then
-            echo "file=$(tr -d '\n' <<< "$file")" >> "$GITHUB_OUTPUT"
-          else
-            echo "::notice::Could not read the TypeScript SDK's spec-coverage test."
-          fi
 
   fix:
     needs: prepare
@@ -153,11 +137,6 @@ jobs:
             --jq '"# \(.title)\nbranch: \(.headRefName)\n\n\(.body)\n\nfiles:\n\([.files[].path] | join("\n"))"' > .auto-fix/pr.md
           gh run view "$RUN_ID" -R "$REPO" --log-failed | tail -c 200000 > .auto-fix/ci-failure.log || true
           [ -s .auto-fix/ci-failure.log ] || gh run view "$RUN_ID" -R "$REPO" > .auto-fix/ci-failure.log
-      - name: Write the TypeScript SDK's wrap-or-skip list
-        if: needs.prepare.outputs.coverage != ''
-        env:
-          COVERAGE: ${{ needs.prepare.outputs.coverage }}
-        run: base64 -d <<< "$COVERAGE" > .auto-fix/ts-spec-coverage.test.ts
       - name: Fix the failure
         id: claude
         uses: anthropics/claude-code-action@d305b0f28abc435c6c13fb5a49abec683fbfc74f # v1.0.296
@@ -175,10 +154,10 @@ jobs:
             - The failed jobs' logs: .auto-fix/ci-failure.log
             - The CI workflows: .github/workflows/
             - The repository rules: CLAUDE.md and AGENTS.md where they exist. Follow them.
-            - For a regeneration PR, when it exists: .auto-fix/ts-spec-coverage.test.ts, the
-              TypeScript SDK's list of which API routes it wraps and which it skips. A new route
-              is wrapped or skipped here the same way, following this SDK's existing patterns.
-              Adding a method is fine: it is additive.
+            - For a regeneration PR: a new API route is wrapped or skipped following this
+              SDK's own coverage and parity tests and the patterns of the routes it already
+              wraps (they mirror the TypeScript SDK's choices). Adding a method is fine: it is
+              additive.
 
             Rules:
             1. Find the root cause in the log, then reproduce the failing command locally where
