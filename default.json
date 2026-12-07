@@ -1,0 +1,61 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "Shared Renovate policy for the client repos (SDKs, CLI, MCP server, integrations, docs). A repo's renovate.json extends this with \"local>rendobar/.github\" and adds only its own rules. Non-majors go in one weekly group and merge themselves when CI passes. Majors get their own PR without waiting for a tick on the dashboard. A major of a dev, build or CI dependency merges itself when CI passes; a major of a runtime dependency can change what the package exposes, so it waits for the owner. When CI fails on any of these PRs, the auto-fix workflow (rendobar/.github) repairs the branch, up to three attempts.",
+  "extends": [
+    "config:recommended",
+    ":semanticCommits",
+    ":dependencyDashboard"
+  ],
+  "semanticCommitType": "chore",
+  "semanticCommitScope": "deps",
+  "commitMessageAction": "bump",
+  "schedule": ["before 6am on Monday"],
+  "timezone": "UTC",
+  "packageRules": [
+    {
+      "matchUpdateTypes": ["patch", "minor", "pin", "digest"],
+      "groupName": "all non-major dependencies",
+      "groupSlug": "all-minor-patch"
+    },
+    {
+      "matchUpdateTypes": ["patch", "minor", "pin", "digest"],
+      "automerge": true,
+      "automergeType": "pr",
+      "platformAutomerge": true
+    },
+    {
+      "matchManagers": ["github-actions"],
+      "pinDigests": true,
+      "groupName": "github-actions",
+      "automerge": true
+    },
+    {
+      "description": "Majors open a PR straight away (no dashboard approval) and do not merge themselves. Must stay below the github-actions rule: a later rule wins.",
+      "matchUpdateTypes": ["major"],
+      "automerge": false,
+      "dependencyDashboardApproval": false,
+      "addLabels": ["dependencies", "major"]
+    },
+    {
+      "description": "A major of a dev, build or CI dependency cannot change the published package's API, so it merges itself once CI passes, after the auto-fix workflow has repaired the branch if needed.",
+      "matchUpdateTypes": ["major"],
+      "matchDepTypes": ["devDependencies", "dependency-groups", "tool.uv.dev-dependencies", "build-system.requires"],
+      "automerge": true,
+      "automergeType": "pr",
+      "platformAutomerge": true
+    },
+    {
+      "matchUpdateTypes": ["major"],
+      "matchManagers": ["github-actions", "devcontainer"],
+      "automerge": true,
+      "automergeType": "pr",
+      "platformAutomerge": true
+    },
+    {
+      "matchPackageNames": ["bun", "oven-sh/setup-bun"],
+      "groupName": "bun"
+    }
+  ],
+  "prHourlyLimit": 4,
+  "prConcurrentLimit": 10
+}
