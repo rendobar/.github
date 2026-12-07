@@ -102,8 +102,7 @@ jobs:
         run: |
           # A job output, not an artifact: artifacts of a public repo are downloadable by anyone.
           if file=$(gh api repos/rendobar/rendobar/contents/packages/sdk/src/__tests__/spec-coverage.test.ts --jq .content); then
-            echo "file=$(tr -d '
-' <<< "$file")" >> "$GITHUB_OUTPUT"
+            echo "file=$(tr -d '\n' <<< "$file")" >> "$GITHUB_OUTPUT"
           else
             echo "::notice::Could not read the TypeScript SDK's spec-coverage test."
           fi
