@@ -39,31 +39,39 @@ jobs:
           REPO: ${{ github.repository }}
           PRS: ${{ inputs.prs }}
         run: |
-          set -euo pipefail
+          set -uo pipefail
           marker="<!-- release-automerge-breaking -->"
+          failed=0
+          safe=()
+          # Breaking releases are disarmed first, so a failure further on can never leave
+          # one armed from an earlier run.
           for n in $(jq -r '.[].number' <<< "$PRS"); do
-            title=$(gh pr view "$n" -R "$REPO" --json title --jq .title)
-            body=$(gh pr view "$n" -R "$REPO" --json body --jq .body)
-            new=$(grep -oE '[0-9]+\.[0-9]+\.[0-9]+' <<< "$title" | tail -1 || true)
+            if ! pr=$(gh pr view "$n" -R "$REPO" --json title,body); then failed=1; continue; fi
+            title=$(jq -r .title <<< "$pr"); body=$(jq -r .body <<< "$pr")
+            new=$(grep -oE '[0-9]+\.[0-9]+\.[0-9]+' <<< "$title" | tail -1)
             # release-please's notes link the comparison as .../compare/<old tag>...<new tag>.
-            old=$(grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.\.\.' <<< "$body" | head -1 | sed 's/\.\.\.$//' || true)
+            old=$(grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.\.\.' <<< "$body" | head -1 | sed 's/\.\.\.$//')
             reason=""
             if grep -q 'BREAKING CHANGE' <<< "$body"; then
               reason="its notes list breaking changes"
             elif [ -n "$new" ] && [ -n "$old" ] && [ "${new%%.*}" -gt "${old%%.*}" ]; then
               reason="it raises the major version from $old to $new"
             fi
-            if [ -z "$reason" ]; then
-              echo "#$n $title: arming auto-merge."
-              gh pr merge "$n" -R "$REPO" --auto --squash
-              continue
-            fi
+            if [ -z "$reason" ]; then safe+=("$n"); continue; fi
             echo "::warning::#$n $title is not auto-merged: $reason."
             gh pr merge "$n" -R "$REPO" --disable-auto > /dev/null 2>&1 || true
-            gh api "repos/$REPO/issues/$n/labels" -f "labels[]=breaking" > /dev/null
+            if [ "$(gh pr view "$n" -R "$REPO" --json autoMergeRequest --jq '.autoMergeRequest != null')" != "false" ]; then
+              echo "::error::Could not confirm auto-merge is off for #$n."; failed=1
+            fi
+            gh api "repos/$REPO/issues/$n/labels" -f "labels[]=breaking" > /dev/null || failed=1
             seen=$(gh api "repos/$REPO/issues/$n/comments" --paginate --jq ".[] | select(.body | contains(\"$marker\")) | .id" | wc -l)
             if [ "$seen" -eq 0 ]; then
               gh pr comment "$n" -R "$REPO" --body "$marker
-          This release is not merged automatically: $reason. A breaking release of a published package needs the owner: merge this PR by hand to ship it, or make the change additive and let the next release go out on its own."
+          This release is not merged automatically: $reason. A breaking release of a published package needs the owner: merge this PR by hand to ship it, or make the change additive and let the next release go out on its own." || failed=1
             fi
           done
+          for n in "${safe[@]}"; do
+            echo "#$n: arming auto-merge."
+            gh pr merge "$n" -R "$REPO" --auto --squash || failed=1
+          done
+          exit "$failed"

@@ -69,11 +69,14 @@ jobs:
           if [ "$state" != "OPEN" ]; then echo "::notice::PR #$PR is $state. Nothing to fix."; exit 0; fi
           if [ "$head" != "$HEAD_SHA" ]; then echo "::notice::PR #$PR moved past $HEAD_SHA. The newer commit gets its own CI run."; exit 0; fi
           case ",$labels," in *,needs-owner,*) echo "::notice::PR #$PR is labelled needs-owner. Leaving it to a person."; exit 0;; esac
+          can_push=false
+          [ -z "$PAT" ] || can_push=$(GH_TOKEN="$PAT" gh api "repos/$REPO" --jq .permissions.push 2>/dev/null || echo false)
+          echo "ORG_AUTOMATION_PAT can push to $REPO: $can_push"
           if [ "$HAS_CLAUDE" != "true" ]; then
             echo "::notice::No CLAUDE_CODE_OAUTH_TOKEN secret, so no automated fix. Create one with 'claude setup-token' and add it as an org secret."
             exit 0
           fi
-          if [ -z "$PAT" ] || [ "$(GH_TOKEN="$PAT" gh api "repos/$REPO" --jq .permissions.push 2>/dev/null)" != "true" ]; then
+          if [ "$can_push" != "true" ]; then
             echo "escalate=ORG_AUTOMATION_PAT is missing or cannot push to $REPO, so a fix could not be pushed. CI failed: $RUN_URL" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -87,6 +90,27 @@ jobs:
           id=$(gh api "repos/$REPO/issues/$PR/comments" -f body="$MARKER
           Automated fix, attempt $attempt of $MAX_ATTEMPTS, for the failed run $RUN_URL. Working on it." --jq .id)
           { echo "run=true"; echo "attempt=$attempt"; echo "comment=$id"; } >> "$GITHUB_OUTPUT"
+      # A regenerated spec can add routes. Whether an SDK wraps a new route or skips it
+      # follows the TypeScript SDK's list in the (private) monorepo. Fetched here, not
+      # in the fix job, so the PAT never sits in the job that runs dependency code.
+      - name: Fetch the TypeScript SDK's wrap-or-skip list
+        id: coverage
+        if: steps.gate.outputs.run == 'true' && startsWith(github.event.workflow_run.head_branch, 'regenerate/')
+        env:
+          GH_TOKEN: ${{ secrets.ORG_AUTOMATION_PAT }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/coverage"
+          if gh api repos/rendobar/rendobar/contents/packages/sdk/src/__tests__/spec-coverage.test.ts             -H "Accept: application/vnd.github.raw" > "$RUNNER_TEMP/coverage/ts-spec-coverage.test.ts"; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Could not read the TypeScript SDK's spec-coverage test."
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.coverage.outputs.found == 'true'
+        with:
+          name: ts-spec-coverage
+          path: ${{ runner.temp }}/coverage/ts-spec-coverage.test.ts
+          retention-days: 1
 
   fix:
     needs: prepare
@@ -134,14 +158,12 @@ jobs:
             --jq '"# \(.title)\nbranch: \(.headRefName)\n\n\(.body)\n\nfiles:\n\([.files[].path] | join("\n"))"' > .auto-fix/pr.md
           gh run view "$RUN_ID" -R "$REPO" --log-failed | tail -c 200000 > .auto-fix/ci-failure.log || true
           [ -s .auto-fix/ci-failure.log ] || gh run view "$RUN_ID" -R "$REPO" > .auto-fix/ci-failure.log
-      # A regenerated spec can add routes. Whether an SDK wraps a new route or skips it
-      # follows the TypeScript SDK's list in the (private) monorepo. Best effort.
-      - name: Fetch the TypeScript SDK's wrap-or-skip list
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: startsWith(github.event.workflow_run.head_branch, 'regenerate/')
-        env:
-          GH_TOKEN: ${{ secrets.ORG_AUTOMATION_PAT }}
-        run: |
-          gh api repos/rendobar/rendobar/contents/packages/sdk/src/__tests__/spec-coverage.test.ts             -H "Accept: application/vnd.github.raw" > .auto-fix/ts-spec-coverage.test.ts             || { echo "::notice::Could not read the TypeScript SDK's spec-coverage test."; rm -f .auto-fix/ts-spec-coverage.test.ts; }
+        continue-on-error: true  # best effort, see prepare
+        with:
+          name: ts-spec-coverage
+          path: .auto-fix
       - name: Fix the failure
         id: claude
         uses: anthropics/claude-code-action@d305b0f28abc435c6c13fb5a49abec683fbfc74f # v1.0.296
@@ -184,7 +206,7 @@ jobs:
           claude_args: |
             --permission-mode acceptEdits
             --max-turns 80
-            --allowedTools "Bash,Read,Edit,Write,Glob,Grep"
+            --allowedTools "Read,Edit,Write,Glob,Grep,Bash(pnpm:*),Bash(npm:*),Bash(npx:*),Bash(node:*),Bash(corepack:*),Bash(bun:*),Bash(bunx:*),Bash(uv:*),Bash(uvx:*),Bash(python:*),Bash(python3:*),Bash(go:*),Bash(gofmt:*),Bash(make:*),Bash(git diff:*),Bash(git status:*),Bash(git log:*),Bash(git show:*),Bash(ls:*),Bash(cat:*),Bash(head:*),Bash(tail:*),Bash(grep:*),Bash(find:*),Bash(wc:*),Bash(diff:*),Bash(jq:*)"
             --disallowedTools "Bash(git commit:*),Bash(git push:*),Bash(git reset:*),Bash(git checkout:*),Bash(gh:*),WebSearch"
             --json-schema '{"type":"object","properties":{"result":{"type":"string","enum":["fixed","breaking","cannot_fix"]},"summary":{"type":"string"}},"required":["result","summary"]}'
       - name: Check and package the change
@@ -200,15 +222,16 @@ jobs:
           summary=$(jq -r '.summary // "The fixer gave no summary."' <<< "$out" | tr '\n' ' ' | cut -c1-1500)
           rm -rf .auto-fix
           git add -A
-          git diff --cached --name-only "$HEAD_SHA" > "$RUNNER_TEMP/changed.txt"
+          # --no-renames: a move out of a protected folder must list its source path too.
+          git diff --cached --no-renames --name-only "$HEAD_SHA" > "$RUNNER_TEMP/changed.txt"
           if [ "$result" = "fixed" ]; then
             if [ ! -s "$RUNNER_TEMP/changed.txt" ]; then
               result=cannot_fix; summary="The fixer reported a fix but changed no file. $summary"
-            elif grep -E '^(\.github/|\.claude/|CLAUDE\.md$|AGENTS\.md$|renovate\.json5?$|release-please-config\.json$|\.release-please-manifest\.json$|CHANGELOG\.md$|(.*/)?openapi\.json$)' "$RUNNER_TEMP/changed.txt"; then
+            elif grep -E '^(\.github/|(.*/)?(\.claude/|CLAUDE\.md$|AGENTS\.md$|renovate\.json5?$|release-please-config\.json$|\.release-please-manifest\.json$|CHANGELOG\.md$|openapi\.json$))' "$RUNNER_TEMP/changed.txt"; then
               result=cannot_fix; summary="The fix touched files it may not change (listed in the run log), so it was dropped. $summary"
             fi
           fi
-          git diff --cached --binary "$HEAD_SHA" > "$RUNNER_TEMP/fix.patch"
+          git diff --cached --no-renames --binary "$HEAD_SHA" > "$RUNNER_TEMP/fix.patch"
           echo "result=$result" >> "$GITHUB_OUTPUT"
           { echo "summary<<AUTOFIX_EOF"; echo "$summary"; echo "AUTOFIX_EOF"; } >> "$GITHUB_OUTPUT"
           echo "Result: $result"; cat "$RUNNER_TEMP/changed.txt"
@@ -273,6 +296,7 @@ jobs:
           ATTEMPT: ${{ needs.prepare.outputs.attempt }}
           COMMENT: ${{ needs.prepare.outputs.comment }}
           ESCALATE: ${{ needs.prepare.outputs.escalate }}
+          PAT: ${{ secrets.ORG_AUTOMATION_PAT }}
           RESULT: ${{ needs.fix.outputs.result }}
           SUMMARY: ${{ needs.fix.outputs.summary }}
           PUSHED: ${{ needs.push.outputs.pushed }}
@@ -288,7 +312,10 @@ jobs:
               breaking/*)
                 reason="The fix would change the package's public API in a breaking way. $SUMMARY"
                 gh api "repos/$REPO/issues/$PR/labels" -f "labels[]=breaking" > /dev/null || true
-                gh pr merge "$PR" -R "$REPO" --disable-auto || true ;;
+                GH_TOKEN="$PAT" gh pr merge "$PR" -R "$REPO" --disable-auto > /dev/null 2>&1 || true
+                if [ "$(gh pr view "$PR" -R "$REPO" --json autoMergeRequest --jq '.autoMergeRequest != null')" = "true" ]; then
+                  echo "::error::Auto-merge is still on for PR #$PR, which needs a breaking change."; exit 1
+                fi ;;
               *) reason="The automated fix did not get CI green (attempt $ATTEMPT, run $RUN_URL). ${SUMMARY:-The fix job failed before it reported.}" ;;
             esac
           fi

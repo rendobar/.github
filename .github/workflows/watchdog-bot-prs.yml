@@ -28,7 +28,10 @@ jobs:
           set -euo pipefail
           cutoff=$(date -u -d '3 days ago' +%s)
           list=$(mktemp)
-          for r in $(gh api "orgs/${REPO%%/*}/repos?type=public&per_page=100" --paginate --jq '.[] | select(.archived | not) | .full_name'); do
+          # Assigned first, so a failed listing stops the run instead of reading as "no PRs".
+          repos=$(gh api "orgs/${REPO%%/*}/repos?type=public&per_page=100" --paginate --jq '.[] | select(.archived | not) | .full_name')
+          [ -n "$repos" ]
+          for r in $repos; do
             gh pr list -R "$r" --state open --limit 100 --json number,title,headRefName,createdAt,url,labels \
               --jq ".[] | select(.headRefName | test(\"^(renovate|regenerate)/\")) | select((.createdAt | fromdate) < $cutoff)
                     | \"- [ ] \(.url) \(.title) (open since \(.createdAt[:10])\([.labels[].name] | map(select(. == \"needs-owner\" or . == \"breaking\")) | if length > 0 then \", \" + join(\", \") else \"\" end))\"" >> "$list"
