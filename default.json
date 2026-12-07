@@ -30,6 +30,12 @@
       "automerge": true
     },
     {
+      "description": "The client repos call this org's own reusable workflows at @main, so a fix here reaches every repo at once. Pinning them to a digest would hold each fix back until the weekly Renovate PR merges.",
+      "matchManagers": ["github-actions"],
+      "matchPackageNames": ["rendobar/**"],
+      "pinDigests": false
+    },
+    {
       "description": "Majors open a PR straight away (no dashboard approval) and do not merge themselves. Must stay below the github-actions rule: a later rule wins.",
       "matchUpdateTypes": ["major"],
       "automerge": false,
