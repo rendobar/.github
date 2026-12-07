@@ -1,0 +1,299 @@
+name: auto-fix
+# Reusable. A client repo calls it from a `workflow_run` on its CI workflow. When CI
+# fails on a bot PR (renovate/* or regenerate/*), Claude edits the PR branch until CI
+# passes, up to three attempts per PR. Claude only edits files. A plain step checks
+# the diff, commits it and pushes it with a PAT, so CI runs again on the new commit
+# (a GITHUB_TOKEN push would not start it). After the third failed attempt, or when
+# the fix would break the package's public API, the PR gets `needs-owner` and an
+# issue so a person picks it up.
+#
+# Needs the org secrets CLAUDE_CODE_OAUTH_TOKEN (from `claude setup-token`) and
+# ORG_AUTOMATION_PAT (push rights on the calling repo). Without the first, the run
+# logs a notice and stops without counting an attempt.
+#
+# Caller:
+#   on:
+#     workflow_run:
+#       workflows: [ci]
+#       types: [completed]
+#   jobs:
+#     auto-fix:
+#       if: >-
+#         github.event.workflow_run.conclusion == 'failure' &&
+#         github.event.workflow_run.event == 'pull_request' &&
+#         github.event.workflow_run.head_repository.full_name == github.repository &&
+#         (startsWith(github.event.workflow_run.head_branch, 'renovate/') ||
+#          startsWith(github.event.workflow_run.head_branch, 'regenerate/'))
+#       uses: rendobar/.github/.github/workflows/auto-fix.yml@main
+#       permissions: { contents: read, actions: read, pull-requests: write, issues: write }
+#       secrets: inherit
+on:
+  workflow_call:
+
+permissions: {}
+
+env:
+  MAX_ATTEMPTS: 3
+  MARKER: "<!-- auto-fix-attempt -->"
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+      issues: write
+    outputs:
+      run: ${{ steps.gate.outputs.run }}
+      pr: ${{ steps.gate.outputs.pr }}
+      attempt: ${{ steps.gate.outputs.attempt }}
+      comment: ${{ steps.gate.outputs.comment }}
+      escalate: ${{ steps.gate.outputs.escalate }}
+    steps:
+      - name: Decide whether to attempt a fix
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.workflow_run.pull_requests[0].number }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+          HAS_CLAUDE: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' }}
+          PAT: ${{ secrets.ORG_AUTOMATION_PAT }}
+        run: |
+          set -euo pipefail
+          echo "pr=$PR" >> "$GITHUB_OUTPUT"
+          if [ -z "$PR" ]; then echo "::notice::The failed run belongs to no open PR. Nothing to fix."; exit 0; fi
+          read -r state head labels < <(gh pr view "$PR" -R "$REPO" --json state,headRefOid,labels \
+            --jq '[.state, .headRefOid, ([.labels[].name] | join(","))] | @tsv')
+          if [ "$state" != "OPEN" ]; then echo "::notice::PR #$PR is $state. Nothing to fix."; exit 0; fi
+          if [ "$head" != "$HEAD_SHA" ]; then echo "::notice::PR #$PR moved past $HEAD_SHA. The newer commit gets its own CI run."; exit 0; fi
+          case ",$labels," in *,needs-owner,*) echo "::notice::PR #$PR is labelled needs-owner. Leaving it to a person."; exit 0;; esac
+          if [ "$HAS_CLAUDE" != "true" ]; then
+            echo "::notice::No CLAUDE_CODE_OAUTH_TOKEN secret, so no automated fix. Create one with 'claude setup-token' and add it as an org secret."
+            exit 0
+          fi
+          if [ -z "$PAT" ] || [ "$(GH_TOKEN="$PAT" gh api "repos/$REPO" --jq .permissions.push 2>/dev/null)" != "true" ]; then
+            echo "escalate=ORG_AUTOMATION_PAT is missing or cannot push to $REPO, so a fix could not be pushed. CI failed: $RUN_URL" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          done_count=$(gh api "repos/$REPO/issues/$PR/comments" --paginate --jq ".[] | select(.body | contains(\"$MARKER\")) | .id" | wc -l)
+          if [ "$done_count" -ge "$MAX_ATTEMPTS" ]; then
+            echo "escalate=CI still fails after $done_count automated fix attempts: $RUN_URL" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          attempt=$((done_count + 1))
+          # The comment is the attempt counter, so it is written before the fix starts.
+          id=$(gh api "repos/$REPO/issues/$PR/comments" -f body="$MARKER
+          Automated fix, attempt $attempt of $MAX_ATTEMPTS, for the failed run $RUN_URL. Working on it." --jq .id)
+          { echo "run=true"; echo "attempt=$attempt"; echo "comment=$id"; } >> "$GITHUB_OUTPUT"
+
+  fix:
+    needs: prepare
+    if: needs.prepare.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      result: ${{ steps.patch.outputs.result }}
+      summary: ${{ steps.patch.outputs.summary }}
+    steps:
+      # The head of a bot branch in this repo (the caller only passes renovate/* and
+      # regenerate/* branches from this repo, never a fork). No credentials stay in .git.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - name: Enable pnpm through corepack
+        if: hashFiles('pnpm-lock.yaml') != ''
+        run: corepack enable
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        if: hashFiles('pyproject.toml') != ''
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: hashFiles('go.mod') != ''
+        with:
+          go-version-file: go.mod
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        if: hashFiles('bunfig.toml', 'bun.lock', 'bun.lockb') != ''
+      - name: Collect the failure
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          PR: ${{ needs.prepare.outputs.pr }}
+        run: |
+          mkdir -p .auto-fix
+          gh pr view "$PR" -R "$REPO" --json title,body,headRefName,files \
+            --jq '"# \(.title)\nbranch: \(.headRefName)\n\n\(.body)\n\nfiles:\n\([.files[].path] | join("\n"))"' > .auto-fix/pr.md
+          gh run view "$RUN_ID" -R "$REPO" --log-failed | tail -c 200000 > .auto-fix/ci-failure.log || true
+          [ -s .auto-fix/ci-failure.log ] || gh run view "$RUN_ID" -R "$REPO" > .auto-fix/ci-failure.log
+      - name: Fix the failure
+        id: claude
+        uses: anthropics/claude-code-action@d305b0f28abc435c6c13fb5a49abec683fbfc74f # v1.0.296
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          # Renovate's runs are started by renovate[bot]. Nothing else may start this.
+          allowed_bots: "renovate[bot]"
+          prompt: |
+            CI failed on pull request #${{ needs.prepare.outputs.pr }} in ${{ github.repository }}.
+            It is an automated dependency update or an SDK regeneration. Make CI pass by editing
+            files in the working tree, which is the PR's head commit.
+
+            - The PR title, body and changed files: .auto-fix/pr.md
+            - The failed jobs' logs: .auto-fix/ci-failure.log
+            - The CI workflows: .github/workflows/
+            - The repository rules: CLAUDE.md and AGENTS.md where they exist. Follow them.
+
+            Rules:
+            1. Find the root cause in the log, then reproduce the failing command locally where
+               you can (install dependencies, run the same test, lint, typecheck or build) and
+               confirm it passes after your change.
+            2. Make the smallest change that fixes it: adapt the code to the new dependency or
+               the regenerated core. Do not revert or pin back the update the PR exists for.
+            3. Never change the package's public API in a breaking way: no removed or renamed
+               exports, methods, parameters or types, no narrowed types, no changed defaults.
+               If the only fix is a breaking change, change nothing and answer "breaking".
+            4. Do not edit .github/, CLAUDE.md, AGENTS.md, .claude/, renovate.json, release-please
+               files, CHANGELOG.md or an OpenAPI spec file, and do not weaken, skip or delete a
+               test or check to make it pass. Those changes are thrown away.
+            5. Do not commit or push. A later step does that.
+            6. If you cannot make it pass, answer "cannot_fix" and say why in the summary.
+
+            Answer with result "fixed", "breaking" or "cannot_fix", and a summary of two or
+            three plain sentences for the PR comment: the cause and what you changed.
+          claude_args: |
+            --permission-mode acceptEdits
+            --max-turns 80
+            --allowedTools "Bash,Read,Edit,Write,Glob,Grep"
+            --disallowedTools "Bash(git commit:*),Bash(git push:*),Bash(git reset:*),Bash(git checkout:*),Bash(gh:*),WebSearch"
+            --json-schema '{"type":"object","properties":{"result":{"type":"string","enum":["fixed","breaking","cannot_fix"]},"summary":{"type":"string"}},"required":["result","summary"]}'
+      - name: Check and package the change
+        id: patch
+        if: always() && steps.claude.outcome != 'skipped'
+        env:
+          OUTPUT: ${{ steps.claude.outputs.structured_output }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          out=${OUTPUT:-}; [ -n "$out" ] || out='{}'
+          result=$(jq -r '.result // "cannot_fix"' <<< "$out")
+          summary=$(jq -r '.summary // "The fixer gave no summary."' <<< "$out" | tr '\n' ' ' | cut -c1-1500)
+          rm -rf .auto-fix
+          git add -A
+          git diff --cached --name-only "$HEAD_SHA" > "$RUNNER_TEMP/changed.txt"
+          if [ "$result" = "fixed" ]; then
+            if [ ! -s "$RUNNER_TEMP/changed.txt" ]; then
+              result=cannot_fix; summary="The fixer reported a fix but changed no file. $summary"
+            elif grep -E '^(\.github/|\.claude/|CLAUDE\.md$|AGENTS\.md$|renovate\.json5?$|release-please-config\.json$|\.release-please-manifest\.json$|CHANGELOG\.md$|(.*/)?openapi\.json$)' "$RUNNER_TEMP/changed.txt"; then
+              result=cannot_fix; summary="The fix touched files it may not change (listed in the run log), so it was dropped. $summary"
+            fi
+          fi
+          git diff --cached --binary "$HEAD_SHA" > "$RUNNER_TEMP/fix.patch"
+          echo "result=$result" >> "$GITHUB_OUTPUT"
+          { echo "summary<<AUTOFIX_EOF"; echo "$summary"; echo "AUTOFIX_EOF"; } >> "$GITHUB_OUTPUT"
+          echo "Result: $result"; cat "$RUNNER_TEMP/changed.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.patch.outputs.result == 'fixed'
+        with:
+          name: auto-fix-patch
+          path: ${{ runner.temp }}/fix.patch
+          retention-days: 7
+
+  push:
+    needs: [prepare, fix]
+    if: needs.fix.outputs.result == 'fixed'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      pushed: ${{ steps.push.outputs.pushed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_branch }}
+          token: ${{ secrets.ORG_AUTOMATION_PAT }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: auto-fix-patch
+          path: ${{ runner.temp }}
+      - name: Commit and push to the PR branch
+        id: push
+        env:
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          if [ "$(git rev-parse HEAD)" != "$HEAD_SHA" ]; then
+            echo "::notice::$BRANCH moved while the fix ran. The newer commit gets its own CI run."
+            echo "pushed=superseded" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          git config user.name "Abdelrahman Essawy"
+          git config user.email "abdelrahman.mo.essawy@gmail.com"
+          git apply --index "$RUNNER_TEMP/fix.patch"
+          git commit -q -m "fix: make the failing checks pass"
+          # Not forced: if the branch moved in the meantime, this fails and nothing is lost.
+          git push origin "HEAD:refs/heads/$BRANCH"
+          echo "pushed=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  report:
+    needs: [prepare, fix, push]
+    if: always() && needs.prepare.outputs.pr != '' && (needs.prepare.outputs.run == 'true' || needs.prepare.outputs.escalate != '')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Report on the PR, and hand it to the owner when the fix stops here
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ needs.prepare.outputs.pr }}
+          ATTEMPT: ${{ needs.prepare.outputs.attempt }}
+          COMMENT: ${{ needs.prepare.outputs.comment }}
+          ESCALATE: ${{ needs.prepare.outputs.escalate }}
+          RESULT: ${{ needs.fix.outputs.result }}
+          SUMMARY: ${{ needs.fix.outputs.summary }}
+          PUSHED: ${{ needs.push.outputs.pushed }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          reason="$ESCALATE"
+          note=""
+          if [ -z "$reason" ]; then
+            case "$RESULT/$PUSHED" in
+              fixed/superseded) note="The branch moved while the fix ran, so it was not pushed. The newer commit gets its own CI run." ;;
+              fixed/?*) note="Pushed $PUSHED. CI runs again on it. $SUMMARY" ;;
+              breaking/*)
+                reason="The fix would change the package's public API in a breaking way. $SUMMARY"
+                gh api "repos/$REPO/issues/$PR/labels" -f "labels[]=breaking" > /dev/null || true
+                gh pr merge "$PR" -R "$REPO" --disable-auto || true ;;
+              *) reason="The automated fix did not get CI green (attempt $ATTEMPT, run $RUN_URL). ${SUMMARY:-The fix job failed before it reported.}" ;;
+            esac
+          fi
+          if [ -n "$COMMENT" ]; then
+            gh api -X PATCH "repos/$REPO/issues/comments/$COMMENT" -f body="$MARKER
+          Automated fix, attempt $ATTEMPT of $MAX_ATTEMPTS ($RUN_URL): ${note:-$reason}" > /dev/null
+          fi
+          [ -n "$reason" ] || exit 0
+          gh api "repos/$REPO/issues/$PR/labels" -f "labels[]=needs-owner" > /dev/null
+          title="PR #$PR needs the owner"
+          issue=$(gh issue list -R "$REPO" --state open --search "\"$title\" in:title" --json number,title --jq ".[] | select(.title == \"$title\") | .number" | head -1)
+          body="$reason
+
+          PR: https://github.com/$REPO/pull/$PR
+          Fix the PR by hand, or remove its needs-owner label and delete its attempt comments to give the automated fix three more tries."
+          if [ -n "$issue" ]; then
+            gh issue comment "$issue" -R "$REPO" --body "$body"
+          else
+            gh issue create -R "$REPO" --title "$title" --label needs-owner --body "$body"
+          fi

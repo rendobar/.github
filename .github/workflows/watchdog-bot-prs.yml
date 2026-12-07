@@ -1,0 +1,51 @@
+name: watchdog-bot-prs
+# Daily. Lists every open renovate/* or regenerate/* PR in the org's public repos
+# that is older than three days, in one issue here, so an update that cannot merge
+# on its own is seen within days instead of sitting for months. The issue is
+# rewritten on every run and closed when the list is empty.
+#
+# GitHub turns off schedules in a public repo after 60 days without a commit.
+# Renovate's updates to the pinned actions in this folder keep the repo active.
+on:
+  schedule:
+    - cron: "41 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  issues: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Find bot PRs older than three days
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TITLE: Bot PRs open for more than three days
+        run: |
+          set -euo pipefail
+          cutoff=$(date -u -d '3 days ago' +%s)
+          list=$(mktemp)
+          for r in $(gh api "orgs/${REPO%%/*}/repos?type=public&per_page=100" --paginate --jq '.[] | select(.archived | not) | .full_name'); do
+            gh pr list -R "$r" --state open --limit 100 --json number,title,headRefName,createdAt,url,labels \
+              --jq ".[] | select(.headRefName | test(\"^(renovate|regenerate)/\")) | select((.createdAt | fromdate) < $cutoff)
+                    | \"- [ ] \(.url) \(.title) (open since \(.createdAt[:10])\([.labels[].name] | map(select(. == \"needs-owner\" or . == \"breaking\")) | if length > 0 then \", \" + join(\", \") else \"\" end))\"" >> "$list"
+          done
+          issue=$(gh issue list -R "$REPO" --state open --search "\"$TITLE\" in:title" --json number,title --jq ".[] | select(.title == env.TITLE) | .number" | head -1)
+          if [ ! -s "$list" ]; then
+            echo "No bot PR is older than three days."
+            [ -z "$issue" ] || gh issue close "$issue" -R "$REPO" --comment "Every bot PR is younger than three days again."
+            exit 0
+          fi
+          cat "$list"
+          body=$(printf '%s\n\n%s\n\n%s\n' \
+            "These Renovate or regeneration PRs have been open for more than three days. Normally they merge themselves once CI passes, with an automated fix when CI fails. One that sits here needs a person: it is a major that changes a public package, a breaking spec change, or the automated fix gave up (needs-owner)." \
+            "$(cat "$list")" \
+            "Updated $(date -u +%Y-%m-%dT%H:%MZ) by $GITHUB_SERVER_URL/$REPO/actions/runs/$GITHUB_RUN_ID")
+          if [ -n "$issue" ]; then
+            gh api -X PATCH "repos/$REPO/issues/$issue" -f body="$body" > /dev/null
+          else
+            gh issue create -R "$REPO" --title "$TITLE" --body "$body"
+          fi

@@ -1,0 +1,69 @@
+name: release-automerge
+# Reusable. Arms auto-merge on the release PRs release-please just opened or updated,
+# so a release ships as soon as its checks pass, the way @rendobar/sdk does. A release
+# that breaks the package never merges itself: when its notes list breaking changes,
+# or its version raises the major, the PR gets the `breaking` label and waits for the
+# owner to merge it by hand. Covers 0.x packages too, where release-please turns a
+# breaking change into a minor bump.
+#
+# Caller, after the release-please job:
+#   automerge:
+#     needs: release-please
+#     if: needs.release-please.outputs.prs_created == 'true'
+#     uses: rendobar/.github/.github/workflows/release-automerge.yml@main
+#     with:
+#       prs: ${{ needs.release-please.outputs.prs }}
+#     secrets:
+#       token: ${{ secrets.RELEASE_TOKEN }}  # a PAT: the merge push must start the release workflow
+on:
+  workflow_call:
+    inputs:
+      prs:
+        description: The `prs` output of release-please-action, a JSON array of PRs.
+        type: string
+        required: true
+    secrets:
+      token:
+        required: true
+
+permissions: {}
+
+jobs:
+  automerge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Auto-merge release PRs that break nothing
+        env:
+          GH_TOKEN: ${{ secrets.token }}
+          REPO: ${{ github.repository }}
+          PRS: ${{ inputs.prs }}
+        run: |
+          set -euo pipefail
+          marker="<!-- release-automerge-breaking -->"
+          for n in $(jq -r '.[].number' <<< "$PRS"); do
+            title=$(gh pr view "$n" -R "$REPO" --json title --jq .title)
+            body=$(gh pr view "$n" -R "$REPO" --json body --jq .body)
+            new=$(grep -oE '[0-9]+\.[0-9]+\.[0-9]+' <<< "$title" | tail -1 || true)
+            # release-please's notes link the comparison as .../compare/<old tag>...<new tag>.
+            old=$(grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.\.\.' <<< "$body" | head -1 | sed 's/\.\.\.$//' || true)
+            reason=""
+            if grep -q 'BREAKING CHANGE' <<< "$body"; then
+              reason="its notes list breaking changes"
+            elif [ -n "$new" ] && [ -n "$old" ] && [ "${new%%.*}" -gt "${old%%.*}" ]; then
+              reason="it raises the major version from $old to $new"
+            fi
+            if [ -z "$reason" ]; then
+              echo "#$n $title: arming auto-merge."
+              gh pr merge "$n" -R "$REPO" --auto --squash
+              continue
+            fi
+            echo "::warning::#$n $title is not auto-merged: $reason."
+            gh pr merge "$n" -R "$REPO" --disable-auto > /dev/null 2>&1 || true
+            gh api "repos/$REPO/issues/$n/labels" -f "labels[]=breaking" > /dev/null
+            seen=$(gh api "repos/$REPO/issues/$n/comments" --paginate --jq ".[] | select(.body | contains(\"$marker\")) | .id" | wc -l)
+            if [ "$seen" -eq 0 ]; then
+              gh pr comment "$n" -R "$REPO" --body "$marker
+          This release is not merged automatically: $reason. A breaking release of a published package needs the owner: merge this PR by hand to ship it, or make the change additive and let the next release go out on its own."
+            fi
+          done
