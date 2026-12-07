@@ -49,6 +49,7 @@ jobs:
       attempt: ${{ steps.gate.outputs.attempt }}
       comment: ${{ steps.gate.outputs.comment }}
       escalate: ${{ steps.gate.outputs.escalate }}
+      coverage: ${{ steps.coverage.outputs.file }}
     steps:
       - name: Decide whether to attempt a fix
         id: gate
@@ -99,18 +100,13 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.ORG_AUTOMATION_PAT }}
         run: |
-          mkdir -p "$RUNNER_TEMP/coverage"
-          if gh api repos/rendobar/rendobar/contents/packages/sdk/src/__tests__/spec-coverage.test.ts             -H "Accept: application/vnd.github.raw" > "$RUNNER_TEMP/coverage/ts-spec-coverage.test.ts"; then
-            echo "found=true" >> "$GITHUB_OUTPUT"
+          # A job output, not an artifact: artifacts of a public repo are downloadable by anyone.
+          if file=$(gh api repos/rendobar/rendobar/contents/packages/sdk/src/__tests__/spec-coverage.test.ts --jq .content); then
+            echo "file=$(tr -d '
+' <<< "$file")" >> "$GITHUB_OUTPUT"
           else
             echo "::notice::Could not read the TypeScript SDK's spec-coverage test."
           fi
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: steps.coverage.outputs.found == 'true'
-        with:
-          name: ts-spec-coverage
-          path: ${{ runner.temp }}/coverage/ts-spec-coverage.test.ts
-          retention-days: 1
 
   fix:
     needs: prepare
@@ -158,12 +154,11 @@ jobs:
             --jq '"# \(.title)\nbranch: \(.headRefName)\n\n\(.body)\n\nfiles:\n\([.files[].path] | join("\n"))"' > .auto-fix/pr.md
           gh run view "$RUN_ID" -R "$REPO" --log-failed | tail -c 200000 > .auto-fix/ci-failure.log || true
           [ -s .auto-fix/ci-failure.log ] || gh run view "$RUN_ID" -R "$REPO" > .auto-fix/ci-failure.log
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: startsWith(github.event.workflow_run.head_branch, 'regenerate/')
-        continue-on-error: true  # best effort, see prepare
-        with:
-          name: ts-spec-coverage
-          path: .auto-fix
+      - name: Write the TypeScript SDK's wrap-or-skip list
+        if: needs.prepare.outputs.coverage != ''
+        env:
+          COVERAGE: ${{ needs.prepare.outputs.coverage }}
+        run: base64 -d <<< "$COVERAGE" > .auto-fix/ts-spec-coverage.test.ts
       - name: Fix the failure
         id: claude
         uses: anthropics/claude-code-action@d305b0f28abc435c6c13fb5a49abec683fbfc74f # v1.0.296
@@ -206,7 +201,7 @@ jobs:
           claude_args: |
             --permission-mode acceptEdits
             --max-turns 80
-            --allowedTools "Read,Edit,Write,Glob,Grep,Bash(pnpm:*),Bash(npm:*),Bash(npx:*),Bash(node:*),Bash(corepack:*),Bash(bun:*),Bash(bunx:*),Bash(uv:*),Bash(uvx:*),Bash(python:*),Bash(python3:*),Bash(go:*),Bash(gofmt:*),Bash(make:*),Bash(git diff:*),Bash(git status:*),Bash(git log:*),Bash(git show:*),Bash(ls:*),Bash(cat:*),Bash(head:*),Bash(tail:*),Bash(grep:*),Bash(find:*),Bash(wc:*),Bash(diff:*),Bash(jq:*)"
+            --allowedTools "Read,Edit,Write,Glob,Grep,Bash(pnpm:*),Bash(npm:*),Bash(npx:*),Bash(node:*),Bash(corepack:*),Bash(bun:*),Bash(bunx:*),Bash(uv:*),Bash(uvx:*),Bash(python:*),Bash(python3:*),Bash(go:*),Bash(gofmt:*),Bash(make:*),Bash(git diff:*),Bash(git status:*),Bash(git log:*),Bash(git show:*),Bash(ls:*),Bash(cat:*),Bash(head:*),Bash(tail:*),Bash(grep:*),Bash(find:*),Bash(wc:*),Bash(diff:*),Bash(jq:*),Bash(rm:*),Bash(mv:*),Bash(mkdir:*),Bash(git mv:*),Bash(git rm:*)"
             --disallowedTools "Bash(git commit:*),Bash(git push:*),Bash(git reset:*),Bash(git checkout:*),Bash(gh:*),WebSearch"
             --json-schema '{"type":"object","properties":{"result":{"type":"string","enum":["fixed","breaking","cannot_fix"]},"summary":{"type":"string"}},"required":["result","summary"]}'
       - name: Check and package the change
@@ -305,6 +300,7 @@ jobs:
           set -euo pipefail
           reason="$ESCALATE"
           note=""
+          disarm_failed=0
           if [ -z "$reason" ]; then
             case "$RESULT/$PUSHED" in
               fixed/superseded) note="The branch moved while the fix ran, so it was not pushed. The newer commit gets its own CI run." ;;
@@ -313,8 +309,8 @@ jobs:
                 reason="The fix would change the package's public API in a breaking way. $SUMMARY"
                 gh api "repos/$REPO/issues/$PR/labels" -f "labels[]=breaking" > /dev/null || true
                 GH_TOKEN="$PAT" gh pr merge "$PR" -R "$REPO" --disable-auto > /dev/null 2>&1 || true
-                if [ "$(gh pr view "$PR" -R "$REPO" --json autoMergeRequest --jq '.autoMergeRequest != null')" = "true" ]; then
-                  echo "::error::Auto-merge is still on for PR #$PR, which needs a breaking change."; exit 1
+                if [ "$(gh pr view "$PR" -R "$REPO" --json autoMergeRequest --jq '.autoMergeRequest != null')" != "false" ]; then
+                  echo "::error::Could not confirm auto-merge is off for PR #$PR, which needs a breaking change."; disarm_failed=1
                 fi ;;
               *) reason="The automated fix did not get CI green (attempt $ATTEMPT, run $RUN_URL). ${SUMMARY:-The fix job failed before it reported.}" ;;
             esac
@@ -336,3 +332,4 @@ jobs:
           else
             gh issue create -R "$REPO" --title "$title" --label needs-owner --body "$body"
           fi
+          exit "$disarm_failed"
