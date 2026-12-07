@@ -134,6 +134,14 @@ jobs:
             --jq '"# \(.title)\nbranch: \(.headRefName)\n\n\(.body)\n\nfiles:\n\([.files[].path] | join("\n"))"' > .auto-fix/pr.md
           gh run view "$RUN_ID" -R "$REPO" --log-failed | tail -c 200000 > .auto-fix/ci-failure.log || true
           [ -s .auto-fix/ci-failure.log ] || gh run view "$RUN_ID" -R "$REPO" > .auto-fix/ci-failure.log
+      # A regenerated spec can add routes. Whether an SDK wraps a new route or skips it
+      # follows the TypeScript SDK's list in the (private) monorepo. Best effort.
+      - name: Fetch the TypeScript SDK's wrap-or-skip list
+        if: startsWith(github.event.workflow_run.head_branch, 'regenerate/')
+        env:
+          GH_TOKEN: ${{ secrets.ORG_AUTOMATION_PAT }}
+        run: |
+          gh api repos/rendobar/rendobar/contents/packages/sdk/src/__tests__/spec-coverage.test.ts             -H "Accept: application/vnd.github.raw" > .auto-fix/ts-spec-coverage.test.ts             || { echo "::notice::Could not read the TypeScript SDK's spec-coverage test."; rm -f .auto-fix/ts-spec-coverage.test.ts; }
       - name: Fix the failure
         id: claude
         uses: anthropics/claude-code-action@d305b0f28abc435c6c13fb5a49abec683fbfc74f # v1.0.296
@@ -151,6 +159,10 @@ jobs:
             - The failed jobs' logs: .auto-fix/ci-failure.log
             - The CI workflows: .github/workflows/
             - The repository rules: CLAUDE.md and AGENTS.md where they exist. Follow them.
+            - For a regeneration PR, when it exists: .auto-fix/ts-spec-coverage.test.ts, the
+              TypeScript SDK's list of which API routes it wraps and which it skips. A new route
+              is wrapped or skipped here the same way, following this SDK's existing patterns.
+              Adding a method is fine: it is additive.
 
             Rules:
             1. Find the root cause in the log, then reproduce the failing command locally where
