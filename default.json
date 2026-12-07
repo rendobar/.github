@@ -56,7 +56,6 @@
       "groupName": "bun"
     }
   ],
-  "dependencyDashboard": true,
   "prHourlyLimit": 4,
   "prConcurrentLimit": 10
 }
