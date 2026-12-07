@@ -193,7 +193,11 @@ jobs:
                files, CHANGELOG.md or an OpenAPI spec file, and do not weaken, skip or delete a
                test or check to make it pass. Those changes are thrown away.
             5. Do not commit or push. A later step does that.
-            6. If you cannot make it pass, answer "cannot_fix" and say why in the summary.
+            6. Never raise the Node, Python or Go versions the package declares it supports
+               (engines, requires-python, the go directive), and never move a dependency past a
+               version cap in renovate.json or past what those declared versions can run. If the
+               update itself needs that, answer "breaking".
+            7. If you cannot make it pass, answer "cannot_fix" and say why in the summary.
 
             Answer with result "fixed", "breaking" or "cannot_fix", and a summary of two or
             three plain sentences for the PR comment: the cause and what you changed.
