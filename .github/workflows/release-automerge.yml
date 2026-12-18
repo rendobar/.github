@@ -39,7 +39,9 @@ jobs:
           REPO: ${{ github.repository }}
           PRS: ${{ inputs.prs }}
         run: |
-          set -uo pipefail
+          # Not -e: the runner starts bash with -e, and a grep that finds nothing would end the run
+          # with no message. Every failure that matters sets `failed` instead.
+          set +e -uo pipefail
           marker="<!-- release-automerge-breaking -->"
           failed=0
           safe=()
@@ -49,6 +51,8 @@ jobs:
             if ! pr=$(gh pr view "$n" -R "$REPO" --json title,body); then failed=1; continue; fi
             title=$(jq -r .title <<< "$pr"); body=$(jq -r .body <<< "$pr")
             new=$(grep -oE '[0-9]+\.[0-9]+\.[0-9]+' <<< "$title" | tail -1)
+            # A title such as "chore: release main" carries no version. The notes' compare link does.
+            [ -n "$new" ] || new=$(grep -oE '\.\.\.v?[0-9]+\.[0-9]+\.[0-9]+' <<< "$body" | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+')
             # release-please's notes link the comparison as .../compare/<old tag>...<new tag>.
             old=$(grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.\.\.' <<< "$body" | head -1 | sed 's/\.\.\.$//')
             reason=""
