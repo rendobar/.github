@@ -1,14 +1,17 @@
 name: watchdog-bot-prs
-# Daily. Lists every open renovate/* or regenerate/* PR in the org's public repos
-# that is older than three days, in one issue here, so an update that cannot merge
-# on its own is seen within days instead of sitting for months. The issue is
-# rewritten on every run and closed when the list is empty.
+# Every six hours. Lists, in one issue here, every open renovate/* or regenerate/*
+# PR in the org's public repos that needs a person: one older than three days, or
+# one whose CI has been failing for six hours (auto-fix had its chance). It also
+# lists a repo whose last scheduled regeneration failed, since that run may have
+# stopped before opening a PR. The issue is rewritten on every run and closed when
+# the list is empty. The owner is assigned when it opens and mentioned in a comment
+# whenever an entry appears, because GitHub sends no notification for an edit.
 #
 # GitHub turns off schedules in a public repo after 60 days without a commit.
 # Renovate's updates to the pinned actions in this folder keep the repo active.
 on:
   schedule:
-    - cron: "41 6 * * *"
+    - cron: "41 */6 * * *"
   workflow_dispatch:
 
 permissions:
@@ -19,36 +22,52 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Find bot PRs older than three days
+      - name: Find bot PRs and regenerations that need a person
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          TITLE: Bot PRs open for more than three days
+          TITLE: Bot PRs and regenerations that need a person
+          OWNER: a-essawy
         run: |
           set -euo pipefail
-          cutoff=$(date -u -d '3 days ago' +%s)
+          old=$(date -u -d '3 days ago' +%s)
+          red=$(date -u -d '6 hours ago' +%s)
           list=$(mktemp)
           # Assigned first, so a failed listing stops the run instead of reading as "no PRs".
           repos=$(gh api "orgs/${REPO%%/*}/repos?type=public&per_page=100" --paginate --jq '.[] | select(.archived | not) | .full_name')
           [ -n "$repos" ]
           for r in $repos; do
-            gh pr list -R "$r" --state open --limit 100 --json number,title,headRefName,createdAt,url,labels \
-              --jq ".[] | select(.headRefName | test(\"^(renovate|regenerate)/\")) | select((.createdAt | fromdate) < $cutoff)
-                    | \"- [ ] \(.url) \(.title) (open since \(.createdAt[:10])\([.labels[].name] | map(select(. == \"needs-owner\" or . == \"breaking\")) | if length > 0 then \", \" + join(\", \") else \"\" end))\"" >> "$list"
+            gh pr list -R "$r" --state open --limit 100 --json number,title,headRefName,createdAt,updatedAt,url,labels,statusCheckRollup \
+              --jq ".[] | select(.headRefName | test(\"^(renovate|regenerate)/\"))
+                    | ([.statusCheckRollup[]? | (.conclusion // .state) | select(. == \"FAILURE\" or . == \"ERROR\" or . == \"TIMED_OUT\" or . == \"STARTUP_FAILURE\")] | length > 0) as \$failing
+                    | select(((.createdAt | fromdate) < $old) or (\$failing and (.updatedAt | fromdate) < $red))
+                    | \"- [ ] \(.url) \(.title) (open since \(.createdAt[:10])\(if \$failing then \", CI failing\" else \"\" end)\([.labels[].name] | map(select(. == \"needs-owner\" or . == \"breaking\")) | if length > 0 then \", \" + join(\", \") else \"\" end))\"" >> "$list"
+            # The workflow page, not the run, is the entry's URL, so a failure that repeats every hour stays one entry.
+            # A repo without a regenerate workflow answers 404, which is skipped.
+            gh run list -R "$r" --workflow regenerate.yml --branch main --limit 1 --json conclusion,url,createdAt \
+              --jq ".[] | select(.conclusion == \"failure\") | \"- [ ] https://github.com/$r/actions/workflows/regenerate.yml the last scheduled regeneration failed (\(.createdAt[:16])Z, \(.url))\"" >> "$list" 2>/dev/null || true
           done
           issue=$(gh issue list -R "$REPO" --state open --search "\"$TITLE\" in:title" --json number,title --jq ".[] | select(.title == env.TITLE) | .number" | head -1)
           if [ ! -s "$list" ]; then
-            echo "No bot PR is older than three days."
-            [ -z "$issue" ] || gh issue close "$issue" -R "$REPO" --comment "Every bot PR is younger than three days again."
+            echo "Nothing needs a person."
+            [ -z "$issue" ] || gh issue close "$issue" -R "$REPO" --comment "Every bot PR and regeneration is healthy again."
             exit 0
           fi
           cat "$list"
           body=$(printf '%s\n\n%s\n\n%s\n' \
-            "These Renovate or regeneration PRs have been open for more than three days. Normally they merge themselves once CI passes, with an automated fix when CI fails. One that sits here needs a person: it is a major that changes a public package, a breaking spec change, or the automated fix gave up (needs-owner)." \
+            "These Renovate or regeneration PRs, or scheduled regenerations, need a person. Normally the PRs merge themselves once CI passes, with an automated fix when CI fails. One listed here is a major that changes a public package, a breaking spec change, CI the automated fix did not repair (needs-owner), or a regeneration that failed before it could open a PR." \
             "$(cat "$list")" \
             "Updated $(date -u +%Y-%m-%dT%H:%MZ) by $GITHUB_SERVER_URL/$REPO/actions/runs/$GITHUB_RUN_ID")
-          if [ -n "$issue" ]; then
-            gh api -X PATCH "repos/$REPO/issues/$issue" -f body="$body" > /dev/null
-          else
-            gh issue create -R "$REPO" --title "$TITLE" --body "$body"
+          if [ -z "$issue" ]; then
+            gh issue create -R "$REPO" --title "$TITLE" --assignee "$OWNER" --body "$body"
+            exit 0
+          fi
+          # Entries whose URL the issue does not list yet.
+          prev=$(gh issue view "$issue" -R "$REPO" --json body --jq .body)
+          added=$(awk '{print $4}' "$list" | while read -r url; do
+            grep -qF -- "$url" <<< "$prev" || grep -F -- " $url " "$list"
+          done)
+          gh api -X PATCH "repos/$REPO/issues/$issue" -f body="$body" > /dev/null
+          if [ -n "$added" ]; then
+            gh issue comment "$issue" -R "$REPO" --body "$(printf '@%s new here:\n\n%s\n' "$OWNER" "$added")"
           fi
