@@ -105,6 +105,9 @@ jobs:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           github_token: ${{ github.token }}
           allowed_bots: "renovate[bot]"
+          # renovate[bot] has no write access, so by default the action denies install, test and
+          # build. This job only runs on same-repo renovate/ branches, and CI installs the same code.
+          restrict_untrusted_prs: "false"
           prompt: |
             Pull request #${{ github.event.pull_request.number }} in ${{ github.repository }} is a Renovate
             dependency update. The working tree is its head commit. Review it before it merges.
