@@ -1,0 +1,312 @@
+name: dep-review
+# Reusable. A repo calls it from its own workflow on pull requests. It does work only
+# on Renovate branches of the same repo; on any other PR its jobs are skipped, and a
+# skipped job satisfies a required check, so it can be required on main.
+#
+# For each Renovate PR, Claude reads the release notes of every updated package
+# between the old and new versions, finds where this repo uses what changed, and:
+#   - adapts the code when a change or deprecation touches it (pushed to the PR),
+#   - lists new features worth adopting in a `dep-adopt` issue (not built here),
+#   - fails the `verdict` check when the update would break this repo or its public
+#     API, so Renovate does not merge it, and hands it to the owner.
+# A review is keyed on the manifest diff, so a rebase or our own fix commit reuses
+# the last verdict instead of paying for a new review.
+#
+# Needs CLAUDE_CODE_OAUTH_TOKEN and ORG_AUTOMATION_PAT (push rights on the calling
+# repo). A private repo on GitHub Free cannot read org secrets: set both on the repo.
+# Without the Claude secret the verdict fails, because an unreviewed update must not
+# merge itself.
+#
+# Caller: its own workflow, .github/workflows/deps.yml, so no path filter on the
+# repo's CI can skip it. See deps.yml in this repo for the file to copy (with
+# `uses: rendobar/.github/.github/workflows/dep-review.yml@main`). Its concurrency
+# queues runs instead of cancelling: the fix commit we push starts a second run,
+# which must wait for the first to post its verdict, then reuses it.
+on:
+  workflow_call:
+
+permissions: {}
+
+env:
+  MARKER: "<!-- dep-review"
+
+jobs:
+  review:
+    if: startsWith(github.head_ref, 'renovate/') && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      key: ${{ steps.gate.outputs.key }}
+      reuse: ${{ steps.gate.outputs.reuse }}
+      result: ${{ steps.patch.outputs.result }}
+      summary: ${{ steps.patch.outputs.summary }}
+      adopt: ${{ steps.patch.outputs.adopt }}
+    steps:
+      # The PR head of a branch in this repo, never a fork. No credentials stay in .git.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Key the review and look for an earlier verdict
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          BASE: ${{ github.event.pull_request.base.ref }}
+          HAS_CLAUDE: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+          # Manifests only: lockfiles move on every rebase, and our own fixes edit code.
+          git diff --merge-base "origin/$BASE" HEAD -- \
+            ':(glob)**/package.json' ':(glob)**/pyproject.toml' ':(glob)**/go.mod' ':(glob)**/requirements*.txt' \
+            ':(glob)**/Cargo.toml' ':(glob)**/Dockerfile' ':(glob).github/workflows/**' 'pnpm-workspace.yaml' > "$RUNNER_TEMP/manifests.diff"
+          key=$(sha256sum "$RUNNER_TEMP/manifests.diff" | cut -c1-16)
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          # Only comments by this workflow's own token: anyone can comment on a public PR.
+          prev=$(gh api "repos/$REPO/issues/$PR/comments" --paginate \
+            --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$MARKER key=$key \"))) | .body | split(\"\n\")[0]" | tail -1)
+          if [ -n "$prev" ]; then
+            reuse=$(sed -E 's/^.* verdict=([a-z_]+).*$/\1/' <<< "$prev")
+            echo "::notice::These updates were reviewed before (key $key, verdict $reuse). Reusing it."
+            echo "reuse=$reuse" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          if [ "$HAS_CLAUDE" != "true" ]; then
+            echo "::error::No CLAUDE_CODE_OAUTH_TOKEN secret, so nobody reviewed this update. Set it on the org (public repos) or the repo (private)."
+            echo "reuse=no_reviewer" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          mkdir -p .dep-review
+          cp "$RUNNER_TEMP/manifests.diff" .dep-review/manifests.diff
+          gh pr view "$PR" -R "$REPO" --json title,body --jq '"# \(.title)\n\n\(.body)"' > .dep-review/pr.md
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: steps.gate.outputs.reuse == ''
+        with:
+          node-version: 22
+      - name: Enable pnpm through corepack
+        if: steps.gate.outputs.reuse == '' && hashFiles('pnpm-lock.yaml') != ''
+        run: corepack enable
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        if: steps.gate.outputs.reuse == '' && hashFiles('pyproject.toml') != ''
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: steps.gate.outputs.reuse == '' && hashFiles('go.mod') != ''
+        with:
+          go-version-file: go.mod
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        if: steps.gate.outputs.reuse == '' && hashFiles('bunfig.toml', 'bun.lock', 'bun.lockb') != ''
+      - name: Review the update
+        id: claude
+        if: steps.gate.outputs.reuse == ''
+        uses: anthropics/claude-code-action@d305b0f28abc435c6c13fb5a49abec683fbfc74f # v1.0.296
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          allowed_bots: "renovate[bot]"
+          prompt: |
+            Pull request #${{ github.event.pull_request.number }} in ${{ github.repository }} is a Renovate
+            dependency update. The working tree is its head commit. Review it before it merges.
+
+            - The PR title and body, with Renovate's release notes where it found them: .dep-review/pr.md
+            - The manifest changes (old and new versions): .dep-review/manifests.diff
+            - The repository rules: CLAUDE.md, AGENTS.md and .claude/rules/ where they exist. Follow them.
+
+            For every updated package:
+            1. Read what changed between the old and the new version: the release notes in the PR
+               body, else the package's GitHub releases or CHANGELOG (WebFetch). Note breaking
+               changes, deprecations, behaviour changes, security fixes and new features.
+            2. Find where this repo uses what changed (Grep). Name files and lines.
+            3. When a change or deprecation touches our code, adapt it with the smallest change
+               and run the checks that cover it (install, typecheck, test, build) until they pass.
+               Do not revert or pin back the update.
+            4. When a new feature would make our code simpler or better in a concrete place,
+               list it under "adopt" with the file and the reason. Do not build it here.
+
+            Rules:
+            - Never change this package's public API in a breaking way (no removed or renamed
+              exports, methods, parameters or types, no narrowed types, no changed defaults). If
+              the update forces one, change nothing and answer "breaking".
+            - Do not edit .github/, CLAUDE.md, AGENTS.md, .claude/, renovate.json, release-please
+              files, CHANGELOG.md or an OpenAPI spec file, and do not weaken, skip or delete a
+              test or check. Those changes are thrown away.
+            - Never raise the Node, Python or Go versions the package declares it supports, and
+              never move a dependency past a version cap in renovate.json.
+            - Do not commit or push. A later step does that.
+
+            Answer with:
+            - result: "safe" (nothing in our code is affected), "adapted" (you changed code and the
+              checks pass), "breaking" (it would break this repo or its public API, or needs a
+              decision), or "cannot_check" (you could not find out; say why).
+            - summary: three to six plain sentences for the PR comment: what changed upstream that
+              matters to us, what you checked, what you changed.
+            - adopt: new features worth using here, each one line with the file. Empty when none.
+          claude_args: |
+            --permission-mode acceptEdits
+            --max-turns 80
+            --allowedTools "Read,Edit,Write,Glob,Grep,WebFetch(domain:github.com),WebFetch(domain:raw.githubusercontent.com),WebFetch(domain:www.npmjs.com),WebFetch(domain:pypi.org),WebFetch(domain:pkg.go.dev),Bash(pnpm:*),Bash(npm:*),Bash(npx:*),Bash(node:*),Bash(corepack:*),Bash(bun:*),Bash(bunx:*),Bash(uv:*),Bash(uvx:*),Bash(python:*),Bash(python3:*),Bash(go:*),Bash(gofmt:*),Bash(make:*),Bash(git diff:*),Bash(git status:*),Bash(git log:*),Bash(git show:*),Bash(ls:*),Bash(cat:*),Bash(head:*),Bash(tail:*),Bash(grep:*),Bash(find:*),Bash(wc:*),Bash(diff:*),Bash(jq:*),Bash(rm:*),Bash(mv:*),Bash(mkdir:*),Bash(git mv:*),Bash(git rm:*)"
+            --disallowedTools "Bash(git commit:*),Bash(git push:*),Bash(git reset:*),Bash(git checkout:*),Bash(gh:*)"
+            --json-schema '{"type":"object","properties":{"result":{"type":"string","enum":["safe","adapted","breaking","cannot_check"]},"summary":{"type":"string"},"adopt":{"type":"array","items":{"type":"string"}}},"required":["result","summary","adopt"]}'
+      - name: Check and package the change
+        id: patch
+        if: always() && steps.claude.outcome != 'skipped'
+        env:
+          OUTPUT: ${{ steps.claude.outputs.structured_output }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          out=${OUTPUT:-}; [ -n "$out" ] || out='{}'
+          result=$(jq -r '.result // "cannot_check"' <<< "$out")
+          summary=$(jq -r '.summary // "The reviewer gave no summary."' <<< "$out" | tr '\r\n' '  ' | cut -c1-2000)
+          adopt=$(jq -r '(.adopt // []) | map("- " + gsub("[\r\n]+"; " ")) | join("\n")' <<< "$out" | cut -c1-4000)
+          rm -rf .dep-review
+          git add -A
+          # --no-renames: a move out of a protected folder must list its source path too.
+          git diff --cached --no-renames --name-only -z "$HEAD_SHA" | tr '\0' '\n' > "$RUNNER_TEMP/changed.txt"
+          if [ "$result" = "adapted" ]; then
+            if [ ! -s "$RUNNER_TEMP/changed.txt" ]; then
+              result=safe; summary="The reviewer reported a change but changed no file. $summary"
+            elif grep -E '^(\.github/|(.*/)?(\.claude/|CLAUDE\.md$|AGENTS\.md$|renovate\.json5?$|release-please-config\.json$|\.release-please-manifest\.json$|CHANGELOG\.md$|openapi\.json$))' "$RUNNER_TEMP/changed.txt"; then
+              result=breaking; summary="The change touched files it may not change (listed in the run log), so it was dropped. $summary"
+            fi
+          fi
+          git diff --cached --no-renames --binary "$HEAD_SHA" > "$RUNNER_TEMP/review.patch"
+          # Reviewer text is untrusted: a random delimiter, and result written last, so no
+          # line in it can end the block early or set another output.
+          eof="EOF_$(openssl rand -hex 16)"
+          { echo "summary<<$eof"; echo "$summary"; echo "$eof"; echo "adopt<<$eof"; echo "$adopt"; echo "$eof"; } >> "$GITHUB_OUTPUT"
+          echo "result=$result" >> "$GITHUB_OUTPUT"
+          echo "Result: $result"; cat "$RUNNER_TEMP/changed.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.patch.outputs.result == 'adapted'
+        with:
+          name: dep-review-patch
+          path: ${{ runner.temp }}/review.patch
+          retention-days: 7
+
+  push:
+    needs: review
+    if: needs.review.outputs.result == 'adapted'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      pushed: ${{ steps.push.outputs.pushed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.head_ref }}
+          token: ${{ secrets.ORG_AUTOMATION_PAT }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dep-review-patch
+          path: ${{ runner.temp }}
+      - name: Commit and push to the PR branch
+        id: push
+        env:
+          BRANCH: ${{ github.head_ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$(git rev-parse HEAD)" != "$HEAD_SHA" ]; then
+            echo "::notice::$BRANCH moved while the review ran. The newer commit gets its own review."
+            echo "pushed=superseded" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          git config user.name "Abdelrahman Essawy"
+          git config user.email "abdelrahman.mo.essawy@gmail.com"
+          git apply --index "$RUNNER_TEMP/review.patch"
+          # Checked again here: the review job ran untrusted code that could fool its own check.
+          if git diff --cached --no-renames --name-only -z HEAD | tr '\0' '\n' \
+            | grep -E '^(\.github/|(.*/)?(\.claude/|CLAUDE\.md$|AGENTS\.md$|renovate\.json5?$|release-please-config\.json$|\.release-please-manifest\.json$|CHANGELOG\.md$|openapi\.json$))'; then
+            echo "::error::The patch touches protected files (above). Not pushed."; exit 1
+          fi
+          git commit -q -m "fix(deps): adapt the code to the updated dependencies"
+          # Not forced: if the branch moved in the meantime, this fails and nothing is lost.
+          git push origin "HEAD:refs/heads/$BRANCH"
+          echo "pushed=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  verdict:
+    needs: [review, push]
+    if: always() && startsWith(github.head_ref, 'renovate/') && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Comment, file adoption ideas, and block the merge when needed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PAT: ${{ secrets.ORG_AUTOMATION_PAT }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          TITLE: ${{ github.event.pull_request.title }}
+          OWNER: a-essawy
+          KEY: ${{ needs.review.outputs.key }}
+          REUSE: ${{ needs.review.outputs.reuse }}
+          RESULT: ${{ needs.review.outputs.result }}
+          SUMMARY: ${{ needs.review.outputs.summary }}
+          ADOPT: ${{ needs.review.outputs.adopt }}
+          PUSHED: ${{ needs.push.outputs.pushed }}
+          PUSH_RESULT: ${{ needs.push.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          verdict=${REUSE:-${RESULT:-cannot_check}}
+          if [ -n "$REUSE" ]; then
+            [ "$verdict" = "no_reviewer" ] && { echo "::error::No reviewer ran ($RUN_URL)."; exit 1; }
+            case "$verdict" in safe|adapted) exit 0 ;; *) echo "::error::Reviewed before with verdict $verdict."; exit 1 ;; esac
+          fi
+          note=""
+          if [ "$verdict" = "adapted" ]; then
+            if [ "$PUSHED" = "superseded" ]; then echo "::notice::The branch moved; the newer commit gets its own review."; exit 0; fi
+            if [ "$PUSH_RESULT" != "success" ] || ! [[ "$PUSHED" =~ ^[0-9a-f]{40}$ ]]; then
+              verdict=cannot_check; SUMMARY="The code changes could not be pushed ($RUN_URL). $SUMMARY"
+            else
+              note="Pushed $PUSHED with the code changes. CI runs again on it."
+            fi
+          fi
+          # Only a passing verdict is remembered: a failed one is reviewed again on the next push.
+          marker="$MARKER verdict=$verdict -->"
+          case "$verdict" in safe|adapted) marker="$MARKER key=$KEY verdict=$verdict -->" ;; esac
+          gh api "repos/$REPO/issues/$PR/comments" -f body="$marker
+          **Dependency review: $verdict** ($RUN_URL)
+
+          $SUMMARY $note" > /dev/null
+          if [ -n "$ADOPT" ]; then
+            gh issue create -R "$REPO" --title "Adopt from: $TITLE" --label dep-adopt --body "Found while reviewing #$PR. Each line is a new feature that could simplify or improve our code. Nothing here is built yet.
+
+          $ADOPT" 2>/dev/null || gh issue create -R "$REPO" --title "Adopt from: $TITLE" --body "Found while reviewing #$PR. Nothing here is built yet.
+
+          $ADOPT"
+          fi
+          [ "$verdict" = "safe" ] && exit 0
+          if [ "$verdict" = "adapted" ]; then
+            # With GitHub auto-merge on (the preset's dev and CI majors) the PR merges once
+            # CI passes on our fix. Otherwise Renovate will not merge a branch someone else
+            # committed to, so it waits for the owner: say so, or it sits unnoticed.
+            [ "$(gh pr view "$PR" -R "$REPO" --json autoMergeRequest --jq '.autoMergeRequest != null')" = "true" ] && exit 0
+            gh api "repos/$REPO/issues/$PR/labels" -f "labels[]=needs-owner" > /dev/null || true
+            gh issue create -R "$REPO" --title "PR #$PR needs the owner: dependency review changed code" --assignee "$OWNER" \
+              --body "$SUMMARY
+
+          PR: https://github.com/$REPO/pull/$PR
+          Review run: $RUN_URL
+          Check the pushed commit and merge when CI is green." > /dev/null || true
+            exit 0
+          fi
+          # Blocked: keep it from merging and hand it to the owner. An issue opened by the
+          # workflow notifies the assignee, which a comment by the owner's own account would not.
+          gh api "repos/$REPO/issues/$PR/labels" -f "labels[]=needs-owner" > /dev/null || true
+          open=$(gh issue list -R "$REPO" --state open --search "in:title \"PR #$PR needs the owner\"" --json number --jq length || echo 0)
+          [ -z "$PAT" ] || GH_TOKEN="$PAT" gh pr merge "$PR" -R "$REPO" --disable-auto > /dev/null 2>&1 || true
+          [ "$open" != "0" ] || gh issue create -R "$REPO" --title "PR #$PR needs the owner: dependency review says $verdict" --assignee "$OWNER" \
+            --body "$SUMMARY
+
+          PR: https://github.com/$REPO/pull/$PR
+          Review run: $RUN_URL
+          Fix it by hand, or close the PR to skip this version." > /dev/null || true
+          echo "::error::Dependency review verdict: $verdict"
+          exit 1
