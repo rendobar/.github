@@ -264,8 +264,10 @@ jobs:
           fi
           [ "$verdict" = "safe" ] && exit 0
           if [ "$verdict" = "adapted" ]; then
-            # Renovate does not automerge a branch someone else committed to, so code
-            # changes always wait for the owner. Say so, or the PR sits unnoticed.
+            # With GitHub auto-merge on (the preset's dev and CI majors) the PR merges once
+            # CI passes on our fix. Otherwise Renovate will not merge a branch someone else
+            # committed to, so it waits for the owner: say so, or it sits unnoticed.
+            [ "$(gh pr view "$PR" -R "$REPO" --json autoMergeRequest --jq '.autoMergeRequest != null')" = "true" ] && exit 0
             gh api "repos/$REPO/issues/$PR/labels" -f "labels[]=needs-owner" > /dev/null || true
             gh issue create -R "$REPO" --title "PR #$PR needs the owner: dependency review changed code" --assignee "$OWNER" \
               --body "$SUMMARY
