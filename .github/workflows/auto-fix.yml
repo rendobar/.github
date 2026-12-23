@@ -200,7 +200,7 @@ jobs:
           rm -rf .auto-fix
           git add -A
           # --no-renames: a move out of a protected folder must list its source path too.
-          git diff --cached --no-renames --name-only "$HEAD_SHA" > "$RUNNER_TEMP/changed.txt"
+          git diff --cached --no-renames --name-only -z "$HEAD_SHA" | tr '\0' '\n' > "$RUNNER_TEMP/changed.txt"
           if [ "$result" = "fixed" ]; then
             if [ ! -s "$RUNNER_TEMP/changed.txt" ]; then
               result=cannot_fix; summary="The fixer reported a fix but changed no file. $summary"
@@ -251,6 +251,11 @@ jobs:
           git config user.name "Abdelrahman Essawy"
           git config user.email "abdelrahman.mo.essawy@gmail.com"
           git apply --index "$RUNNER_TEMP/fix.patch"
+          # Checked again here: the fix job ran untrusted code that could fool its own check.
+          if git diff --cached --no-renames --name-only -z HEAD | tr '\0' '\n' \
+            | grep -E '^(\.github/|(.*/)?(\.claude/|CLAUDE\.md$|AGENTS\.md$|renovate\.json5?$|release-please-config\.json$|\.release-please-manifest\.json$|CHANGELOG\.md$|openapi\.json$))'; then
+            echo "::error::The patch touches protected files (above). Not pushed."; exit 1
+          fi
           git commit -q -m "fix: make the failing checks pass"
           # Not forced: if the branch moved in the meantime, this fails and nothing is lost.
           git push origin "HEAD:refs/heads/$BRANCH"
