@@ -1,5 +1,5 @@
 name: dep-review
-# Reusable. A repo's CI calls it as one more job on pull requests. It does work only
+# Reusable. A repo calls it from its own workflow on pull requests. It does work only
 # on Renovate branches of the same repo; on any other PR its jobs are skipped, and a
 # skipped job satisfies a required check, so it can be required on main.
 #
@@ -17,11 +17,11 @@ name: dep-review
 # Without the Claude secret the verdict fails, because an unreviewed update must not
 # merge itself.
 #
-# Caller (a job in the repo's CI workflow, which must run on pull_request):
-#   dep-review:
-#     uses: rendobar/.github/.github/workflows/dep-review.yml@main
-#     permissions: { contents: read, pull-requests: write, issues: write }
-#     secrets: inherit
+# Caller: its own workflow, .github/workflows/deps.yml, so no path filter on the
+# repo's CI can skip it. See deps.yml in this repo for the file to copy (with
+# `uses: rendobar/.github/.github/workflows/dep-review.yml@main`). Its concurrency
+# queues runs instead of cancelling: the fix commit we push starts a second run,
+# which must wait for the first to post its verdict, then reuses it.
 on:
   workflow_call:
 
@@ -262,7 +262,19 @@ jobs:
 
           $ADOPT"
           fi
-          case "$verdict" in safe|adapted) exit 0 ;; esac
+          [ "$verdict" = "safe" ] && exit 0
+          if [ "$verdict" = "adapted" ]; then
+            # Renovate does not automerge a branch someone else committed to, so code
+            # changes always wait for the owner. Say so, or the PR sits unnoticed.
+            gh api "repos/$REPO/issues/$PR/labels" -f "labels[]=needs-owner" > /dev/null || true
+            gh issue create -R "$REPO" --title "PR #$PR needs the owner: dependency review changed code" --assignee "$OWNER" \
+              --body "$SUMMARY
+
+          PR: https://github.com/$REPO/pull/$PR
+          Review run: $RUN_URL
+          Check the pushed commit and merge when CI is green." > /dev/null || true
+            exit 0
+          fi
           # Blocked: keep it from merging and hand it to the owner. An issue opened by the
           # workflow notifies the assignee, which a comment by the owner's own account would not.
           gh api "repos/$REPO/issues/$PR/labels" -f "labels[]=needs-owner" > /dev/null || true
